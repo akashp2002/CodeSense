@@ -93,7 +93,11 @@ class SymbolExtractor:
                 ))
 
         elif node.type in import_types:
+            # `from pkg import Name` references Name; pkg is only where it lives.
+            module_node = node.child_by_field_name('module_name')
             for child in node.children:
+                if child == module_node:
+                    continue
                 if child.type in ('dotted_name', 'identifier', 'scoped_identifier'):
                     symbol_name = code[child.start_byte:child.end_byte].decode('utf8').split('.')[-1]
                     refs.append(SymbolReference(

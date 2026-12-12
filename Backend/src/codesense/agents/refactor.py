@@ -1,8 +1,8 @@
 import sys
 import os
 import re
-import time
 import traceback
+from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
 from codesense.llm_manager import get_llm
 from langgraph.prebuilt import create_react_agent
@@ -22,6 +22,16 @@ class RefactorAgent:
     def __init__(self, model_name: str = "qwen/qwen3.8-27b", vector_store=None):
         self.llm = get_llm(purpose="coding", temperature=0, max_tokens=512)
         self.timeout_seconds = 120
+
+    @staticmethod
+    def _message_text(content) -> str:
+        """Flatten MCP/LangChain content blocks into the text meant for the user."""
+        if isinstance(content, list):
+            return "\n".join(
+                block.get("text", "") if isinstance(block, dict) else str(block)
+                for block in content
+            ).strip()
+        return str(content)
 
     @staticmethod
     def _requested_symbol_rename(prompt: str) -> tuple[str, str] | None:
@@ -82,8 +92,16 @@ class RefactorAgent:
         server_params = StdioServerParameters(
             command=sys.executable,
             args=["-m", "codesense.mcp.server"],
+            # The MCP client adds only basics such as PATH; API keys, the JWT secret,
+            # and (outside the push phase) the GitHub token stay in this process.
             env={
-                **os.environ,
+                "PYTHONPATH": str(Path(__file__).resolve().parents[2]),
+                "PYTHONIOENCODING": "utf-8",
+                **(
+                    {"GITHUB_TOKEN": os.environ["GITHUB_TOKEN"]}
+                    if phase == "push" and os.getenv("GITHUB_TOKEN")
+                    else {}
+                ),
                 **({"CODESENSE_REPO_PATH": repository_path} if repository_path else {}),
                 "CODESENSE_TOOL_PHASE": phase,
                 "CODESENSE_TOOL_APPROVED": "1" if approved else "0",
@@ -127,7 +145,7 @@ class RefactorAgent:
                                 "new_name": new_name,
                             }
                         )
-                        return sanitize_output(str(result))
+                        return sanitize_output(self._message_text(result))
 
                     system_prompt = (
                         "You are a precise code refactoring engineer.\n\n"
@@ -160,7 +178,7 @@ class RefactorAgent:
                         {"messages": [("user", prompt)]},
                         config={"recursion_limit": 6},
                     )
-                    return sanitize_output(result["messages"][-1].content)
+                    return sanitize_output(self._message_text(result["messages"][-1].content))
                 except Exception as inner_e:
                     print(f"\n{'='*60}")
                     print(f"REFACTOR AGENT INNER ERROR:")

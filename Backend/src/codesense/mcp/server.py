@@ -1,8 +1,8 @@
 from mcp.server.fastmcp import FastMCP
+import ast
 import os
 import re
 import subprocess
-import sys
 from functools import wraps
 from pathlib import Path
 from github import Github
@@ -116,6 +116,8 @@ def _rename_identifier_nodes(source: bytes, old_name: str, new_name: str):
         parent = node.parent
         if parent and parent.type == "attribute" and parent.child_by_field_name("attribute") == node:
             continue
+        if _is_keyword_name(node):
+            continue
 
         scope = node_scopes[id(node)]
         binding = None
@@ -128,7 +130,27 @@ def _rename_identifier_nodes(source: bytes, old_name: str, new_name: str):
         if binding is target_definition:
             replacements.append((node.start_byte, node.end_byte))
 
+    container = target_definition.parent.parent
+    if container.type == "decorated_definition":
+        container = container.parent
+    if container == root:
+        replacements += _dunder_all_spans(root, old_name)
     return tree, replacements, len(definitions)
+
+
+def _is_method(tree, name: str) -> bool:
+    for node in _walk_tree(tree.root_node):
+        if node.type != "function_definition":
+            continue
+        name_node = node.child_by_field_name("name")
+        if name_node.text.decode("utf-8") != name:
+            continue
+        ancestor = node.parent
+        while ancestor and ancestor.type in {"decorated_definition", "block"}:
+            ancestor = ancestor.parent
+        if ancestor and ancestor.type == "class_definition":
+            return True
+    return False
 
 
 def _definition_span(source: bytes, tree, name: str) -> tuple[int, int] | None:
@@ -149,76 +171,128 @@ def _definition_span(source: bytes, tree, name: str) -> tuple[int, int] | None:
     return definitions[0] if len(definitions) == 1 else None
 
 
-def _module_names_for_file(repo_path: Path, file_path: Path) -> set[str]:
-    relative_parts = list(file_path.relative_to(repo_path).with_suffix("").parts)
-    if relative_parts[-1] == "__init__":
-        relative_parts.pop()
-    return {".".join(relative_parts[index:]) for index in range(len(relative_parts))}
+def _module_parts(repo_path: Path, file_path: Path) -> tuple[str, ...]:
+    parts = list(file_path.relative_to(repo_path).with_suffix("").parts)
+    if parts[-1] == "__init__":
+        parts.pop()
+    return tuple(parts)
+
+
+def _names_module(module: str, package: tuple[str, ...], targets: set[tuple[str, ...]]) -> bool:
+    """Whether an import's module text, as written inside `package`, is one of the targets."""
+    name = module.lstrip(".")
+    parts = tuple(name.split(".")) if name else ()
+    level = len(module) - len(name)
+    if level:
+        if level - 1 > len(package):
+            return False
+        return (*package[:len(package) - (level - 1)], *parts) in targets
+    # The import root (repository, src/, ...) is unknown, so match on the path's tail.
+    return bool(parts) and any(target[-len(parts):] == parts for target in targets)
+
+
+def _is_keyword_name(node) -> bool:
+    """`f(name=1)` names a parameter of f, not the symbol."""
+    parent = node.parent
+    return bool(
+        parent
+        and parent.type == "keyword_argument"
+        and parent.child_by_field_name("name") == node
+    )
 
 
 def _import_reference_replacements(
     source: bytes,
-    module_names: set[str],
+    package: tuple[str, ...],
+    targets: set[tuple[str, ...]],
     old_name: str,
-    new_name: str,
-):
-    parser = Parser(Language(tspython.language()))
-    root = parser.parse(source).root_node
-    imported_bindings = []
-    import_replacements = []
+) -> tuple[list[tuple[int, int]], bool]:
+    """Find uses of `old_name` imported from the target modules.
+
+    Also reports whether this file re-exports the symbol under its old name, in
+    which case imports from this file have to change too.
+    """
+    root = Parser(Language(tspython.language())).parse(source).root_node
+    replacements: set[tuple[int, int]] = set()
+    uses_local_name = False
+    module_aliases: set[str] = set()
+
+    def text(node) -> str:
+        return node.text.decode("utf-8")
+
+    def original_and_local(node) -> tuple:
+        if node.type == "aliased_import":
+            return node.child_by_field_name("name"), text(node.child_by_field_name("alias"))
+        return node, text(node)
 
     for node in _walk_tree(root):
-        if node.type != "import_from_statement":
-            continue
-        module_node = node.child_by_field_name("module_name")
-        name_node = node.child_by_field_name("name")
-        if not module_node or not name_node:
-            continue
-        module_name = module_node.text.decode("utf-8")
-        if module_name not in module_names:
-            continue
+        if node.type == "import_statement":
+            for name_node in node.children_by_field_name("name"):
+                original, local_name = original_and_local(name_node)
+                if _names_module(text(original), package, targets):
+                    module_aliases.add(local_name)
+        elif node.type == "import_from_statement":
+            module = text(node.child_by_field_name("module_name"))
+            from_target = _names_module(module, package, targets)
+            if from_target and any(child.type == "wildcard_import" for child in node.children):
+                uses_local_name = True
+            for name_node in node.children_by_field_name("name"):
+                original, local_name = original_and_local(name_node)
+                separator = "" if module.endswith(".") else "."
+                if from_target and text(original) == old_name:
+                    replacements.add((original.start_byte, original.end_byte))
+                    uses_local_name |= name_node.type != "aliased_import"
+                elif _names_module(f"{module}{separator}{text(original)}", package, targets):
+                    module_aliases.add(local_name)
 
-        imported_node = name_node
-        local_name = old_name
-        if name_node.type == "aliased_import":
-            imported_node = name_node.child_by_field_name("name")
-            alias_node = name_node.child_by_field_name("alias")
-            if alias_node:
-                local_name = alias_node.text.decode("utf-8")
-        if not imported_node or imported_node.text.decode("utf-8") != old_name:
-            continue
-
-        import_replacements.append((imported_node.start_byte, imported_node.end_byte))
-        imported_bindings.append((local_name, imported_node))
-
-    if not imported_bindings:
-        return []
-
-    replacements = list(import_replacements)
     for node in _walk_tree(root):
-        if node.type != "identifier" or node.text.decode("utf-8") not in {
-            binding[0] for binding in imported_bindings
-        }:
+        if node.type == "attribute":
+            attribute = node.child_by_field_name("attribute")
+            if text(attribute) == old_name and text(node.child_by_field_name("object")) in module_aliases:
+                replacements.add((attribute.start_byte, attribute.end_byte))
             continue
-        if any(node.start_byte == start and node.end_byte == end for start, end in import_replacements):
+        if not uses_local_name or node.type != "identifier" or text(node) != old_name:
             continue
         parent = node.parent
         if parent and parent.type == "attribute" and parent.child_by_field_name("attribute") == node:
             continue
-
-        shadowed = False
+        if _is_keyword_name(node):
+            continue
         ancestor = parent
+        shadowed = in_import = False
         while ancestor:
+            if ancestor.type in {"import_statement", "import_from_statement"}:
+                in_import = True  # handled above, or an unrelated import
             if ancestor.type == "function_definition":
                 parameters = ancestor.child_by_field_name("parameters")
-                if parameters:
-                    if any(parameter.text == node.text for parameter in _parameter_binding_nodes(parameters)):
-                        shadowed = True
+                if parameters and any(
+                    parameter.text == node.text for parameter in _parameter_binding_nodes(parameters)
+                ):
+                    shadowed = True
             ancestor = ancestor.parent
-        if not shadowed:
-            replacements.append((node.start_byte, node.end_byte))
+        if not shadowed and not in_import:
+            replacements.add((node.start_byte, node.end_byte))
 
-    return replacements
+    if uses_local_name:
+        replacements.update(_dunder_all_spans(root, old_name))
+    return sorted(replacements), uses_local_name
+
+
+def _dunder_all_spans(root, name: str) -> list[tuple[int, int]]:
+    """Locate `name` inside a module's __all__ list."""
+    spans = []
+    for statement in root.children:
+        assignment = statement.children[0] if statement.type == "expression_statement" else None
+        if assignment is None or assignment.type not in {"assignment", "augmented_assignment"}:
+            continue
+        if assignment.child_by_field_name("left").text != b"__all__":
+            continue
+        spans += [
+            (node.start_byte, node.end_byte)
+            for node in _walk_tree(assignment)
+            if node.type == "string_content" and node.text.decode("utf-8") == name
+        ]
+    return spans
 
 
 def _apply_replacements(source: bytes, replacements: list[tuple[int, int]], new_name: str) -> bytes:
@@ -236,21 +310,23 @@ def _apply_edits(source: bytes, edits: list[tuple[int, int, bytes]]) -> bytes:
 
 
 def _validate_python_file(file_path: Path, repo_path: Path) -> str:
-    compile_result = subprocess.run(
-        [sys.executable, "-m", "py_compile", str(file_path)],
-        cwd=str(repo_path),
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if compile_result.returncode:
-        raise RuntimeError(compile_result.stderr.strip() or "Python validation failed.")
+    # Parse in this process. Running `python -m` from inside the repository would
+    # import modules the repository supplies, executing untrusted code.
+    try:
+        ast.parse(file_path.read_bytes(), filename=file_path.name)
+    except (SyntaxError, ValueError) as error:
+        raise RuntimeError(f"Python validation failed: {error}") from error
 
     diff_result = subprocess.run(
         ["git", "--no-pager", "diff", "--check"],
         cwd=str(repo_path),
+        # Required: this process's stdin is the MCP pipe, and on Windows a child that
+        # inherits it hangs until the whole refactor times out.
+        stdin=subprocess.DEVNULL,
+        timeout=30,
         capture_output=True,
-        text=True,
+        encoding="utf-8",
+        errors="replace",
         check=False,
     )
     return diff_result.stdout.strip() or diff_result.stderr.strip()
@@ -343,16 +419,29 @@ def replace_in_file(file_path: str, search_string: str, replacement_string: str)
     try:
         if full_path.stat().st_size > MAX_TOOL_FILE_BYTES:
             raise GuardrailViolation("The target file exceeds the 1 MB edit limit.")
-        content = full_path.read_text(encoding="utf-8")
+        content = full_path.read_bytes().decode("utf-8")
+        uses_crlf = "\r\n" in content
+        if uses_crlf:
+            content = content.replace("\r\n", "\n")
+        search_string = search_string.replace("\r\n", "\n")
         if search_string not in content:
             return f"Error: '{search_string}' not found in {file_path}."
         
         if content.count(search_string) > 25:
             raise GuardrailViolation("The edit matches more than 25 locations; narrow the search text.")
-        updated_content = content.replace(search_string, replacement_string)
+        updated_content = content.replace(
+            search_string, replacement_string.replace("\r\n", "\n")
+        )
+        if full_path.suffix == ".py":
+            try:
+                ast.parse(updated_content, filename=full_path.name)
+            except (SyntaxError, ValueError) as error:
+                return f"Error: the edit would break {file_path}: {error}. No change was made."
+        if uses_crlf:
+            updated_content = updated_content.replace("\n", "\r\n")
         if len(updated_content.encode("utf-8")) > MAX_TOOL_FILE_BYTES:
             raise GuardrailViolation("The edited file would exceed the 1 MB tool limit.")
-        full_path.write_text(updated_content, encoding="utf-8")
+        full_path.write_bytes(updated_content.encode("utf-8"))
         return f"Successfully replaced occurrences in {file_path}."
     except GuardrailViolation:
         raise
@@ -435,6 +524,11 @@ def rename_symbol(file_path: str, old_name: str, new_name: str) -> str:
                 )
         if definition_count > 1:
             return f"Error: '{old_name}' has {definition_count} definitions in {file_path}; rename is ambiguous."
+        if _is_method(Parser(Language(tspython.language())).parse(original), old_name):
+            return (
+                f"Error: '{old_name}' is a method. Its callers cannot be resolved reliably "
+                "without type information, so it was not renamed."
+            )
         tree, _, conflicting_definition_count = _rename_identifier_nodes(
             original, new_name, old_name
         )
@@ -463,26 +557,46 @@ def rename_symbol(file_path: str, old_name: str, new_name: str) -> str:
                 len(edits) - (1 if definition_to_remove is not None else 0),
             )
         }
-        module_names = _module_names_for_file(repo_path, full_path)
+        candidates = {}
         for candidate in repo_path.rglob("*.py"):
-            if candidate == full_path or any(part in {".venv", "__pycache__", ".git"} for part in candidate.parts):
+            relative = candidate.relative_to(repo_path)
+            if candidate == full_path or any(
+                part in {".venv", "__pycache__", ".git", "node_modules"} for part in relative.parts
+            ):
                 continue
             try:
                 candidate = validate_repository_path(repo_path, candidate)
                 if candidate.stat().st_size > MAX_TOOL_FILE_BYTES:
                     continue
+                candidates[candidate] = (relative.parent.parts, candidate.read_bytes())
             except (GuardrailViolation, OSError):
                 continue
-            candidate_source = candidate.read_bytes()
-            candidate_replacements = _import_reference_replacements(
-                candidate_source, module_names, old_name, new_name
-            )
-            if candidate_replacements:
-                changes[candidate] = (
-                    candidate_source,
-                    _apply_replacements(candidate_source, candidate_replacements, new_name),
-                    len(candidate_replacements),
+
+        # A package that re-exports the symbol is a further module to import it from,
+        # so repeat until no new re-export turns up.
+        targets = {_module_parts(repo_path, full_path)}
+        while True:
+            target_count = len(targets)
+            references = {}
+            for candidate, (package, candidate_source) in candidates.items():
+                if old_name.encode("utf-8") not in candidate_source:
+                    continue
+                spans, reexports = _import_reference_replacements(
+                    candidate_source, package, targets, old_name
                 )
+                if spans:
+                    references[candidate] = spans
+                if reexports:
+                    targets.add(_module_parts(repo_path, candidate))
+            if len(targets) == target_count:
+                break
+        for candidate, spans in references.items():
+            candidate_source = candidates[candidate][1]
+            changes[candidate] = (
+                candidate_source,
+                _apply_replacements(candidate_source, spans, new_name),
+                len(spans),
+            )
 
         for changed_path, (_, updated, _) in changes.items():
             changed_path.write_bytes(updated)
@@ -515,8 +629,11 @@ def get_git_diff() -> str:
         result = subprocess.run(
             ["git", "--no-pager", "diff"],
             cwd=str(repo_path),
+            stdin=subprocess.DEVNULL,
+            timeout=30,
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             check=True
         )
         return result.stdout.strip() if result.stdout.strip() else "No changes."

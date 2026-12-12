@@ -264,3 +264,32 @@ def test_credential_detection_matches_secret_assignments():
     assert contains_sensitive_data('Set-Cookie: sessionid=abcd1234efgh5678ijklmnop; Path=/')
     assert contains_sensitive_data('https://example.com/?api_key=abcd1234efgh5678ijklmnop')
     assert contains_sensitive_data('AWS_SESSION_TOKEN="abc123def456ghi789jkl012mno345pqr678stu901vwx234"')
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "access_token = create_access_token(user)",
+        "    secret_keys = _make_keys_list(secret_key)",
+        "password=form_data.password",
+        "token: str | None = Depends(oauth2_scheme)",
+        "session_id = session_ids2[index]",
+        "refresh_token = load_refresh_token2(request)",
+    ],
+)
+def test_credential_detection_ignores_code_that_handles_credentials(code):
+    assert not contains_sensitive_data(code)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "password = 'p@ssw0rd!'",
+        "SECRET_KEY = \"correct-horse-battery\"",
+        "token=SuperSecretToken123456",
+        "refresh_token: 8f14e45fceea167a5a36dedd4bea2543",
+        "API_KEY=abcd1234-efgh5678",
+    ],
+)
+def test_credential_detection_still_catches_literals(text):
+    assert contains_sensitive_data(text)

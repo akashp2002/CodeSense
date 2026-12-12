@@ -1,7 +1,6 @@
 import os
 import difflib
 import re
-import subprocess
 from pathlib import Path
 from typing import Literal
 from pydantic import BaseModel, Field
@@ -17,7 +16,9 @@ from codesense.guardrails import (
     sanitize_output,
     validate_user_input,
 )
+from codesense.git_utils import GitError, diff_fingerprint, run_git, staged_diff
 from codesense.agents.semantic_search import SemanticSearchAgent
+from codesense.ingestion.github_loader import remove_tree
 from codesense.ingestion.parser import CodeParser, SUPPORTED_EXTENSIONS
 from codesense.ingestion.chunker import SemanticChunker
 from codesense.ingestion.symbol_table import SymbolExtractor
@@ -40,7 +41,12 @@ class IntentClassification(BaseModel):
     )
 
 class SupervisorAgent:
-    def __init__(self, user_id: str = "default", model_name: str = "qwen/qwen3.8-27b"):
+    def __init__(
+        self,
+        user_id: str = "default",
+        model_name: str = "qwen/qwen3.8-27b",
+        tenant_id: str = "default",
+    ):
         self.user_id = user_id
         self.llm = get_llm(
             purpose="fast",
@@ -49,8 +55,8 @@ class SupervisorAgent:
         ).with_structured_output(IntentClassification)
         
         # Initialize specialized isolated stores
-        self.vector_store = VectorStore(user_id=self.user_id)
-        self.graph_store = GraphStore(user_id=self.user_id)
+        self.vector_store = VectorStore(tenant_id=tenant_id)
+        self.graph_store = GraphStore(tenant_id=tenant_id)
 
         # Initialize specialist tools with isolated stores
         self.search_agent = SemanticSearchAgent(vector_store=self.vector_store)
@@ -100,6 +106,7 @@ class SupervisorAgent:
                     session_id=state.get("_audit_session_id"),
                 )
                 state["diff_data"] = None
+                state["approval_id"] = None
                 state["requires_approval"] = False
                 state["error"] = (
                     "The proposed changes exceed the safe output limit or contain sensitive data. "
@@ -248,6 +255,14 @@ class SupervisorAgent:
 
         print("Semantic Search: Retrieving code chunks...")
         results = self.search_agent.search_codebase(state["question"], limit=5)
+        if state.get("_repository_path"):
+            # Keep the server's directory layout out of prompts and answers.
+            repo_path = Path(state["_repository_path"])
+            for result in results:
+                result["file_path"] = (
+                    self._repository_relative_path(result["file_path"], repo_path)
+                    or Path(result["file_path"]).name
+                )
         state["search_results"] = results
         return state
 
@@ -271,6 +286,8 @@ class SupervisorAgent:
 
         for file_path in repo_path.rglob("*.py"):
             if any(part in skipped_directories for part in file_path.relative_to(repo_path).parts):
+                continue
+            if file_path.is_symlink() or not file_path.is_file():
                 continue
             tree, source = parser.parse_file(str(file_path))
             pending = [tree.root_node]
@@ -412,7 +429,8 @@ class SupervisorAgent:
         for file_path in sorted(repo_path.rglob("*")):
             relative_path = file_path.relative_to(repo_path)
             if (
-                not file_path.is_file()
+                file_path.is_symlink()
+                or not file_path.is_file()
                 or file_path.suffix.lower() not in SUPPORTED_EXTENSIONS
                 or any(part in skipped_directories for part in relative_path.parts)
             ):
@@ -526,7 +544,7 @@ class SupervisorAgent:
     @staticmethod
     def _repository_relative_path(file_path: str | Path, repo_path: Path) -> str | None:
         try:
-            return Path(file_path).resolve().relative_to(repo_path.resolve()).as_posix()
+            return (repo_path / file_path).resolve().relative_to(repo_path.resolve()).as_posix()
         except ValueError:
             return None
 
@@ -538,7 +556,6 @@ class SupervisorAgent:
         working tree.  The diff is generated from the sandbox.
         """
         import shutil
-        import stat
         print(f"Refactor Agent: Processing request '{state['question']}'")
         
         repo_path = Path(
@@ -548,25 +565,31 @@ class SupervisorAgent:
         ).resolve()
         staging_path = Path(f"{repo_path}_staging")
         
-        def remove_readonly(func, path, excinfo):
-            os.chmod(path, stat.S_IWRITE)
-            try:
-                func(path)
-            except Exception:
-                pass
-
         # 1. Create a lightweight staging area (skip .git for speed)
-        if os.path.exists(staging_path):
-            shutil.rmtree(staging_path, onerror=remove_readonly)
-        shutil.copytree(repo_path, staging_path, ignore=shutil.ignore_patterns('.git'))
-        
-        # Init a fresh git repo so get_git_diff still works
-        subprocess.run(["git", "init"], cwd=staging_path, capture_output=True, check=False)
-        subprocess.run(["git", "add", "."], cwd=staging_path, capture_output=True, check=False)
-        subprocess.run(["git", "commit", "-m", "baseline", "--allow-empty"], cwd=staging_path,
-                        capture_output=True, check=False, env={**os.environ, "GIT_AUTHOR_NAME": "CodeSense",
-                        "GIT_AUTHOR_EMAIL": "bot@codesense", "GIT_COMMITTER_NAME": "CodeSense",
-                        "GIT_COMMITTER_EMAIL": "bot@codesense"})
+        remove_tree(staging_path)
+        shutil.copytree(
+            repo_path,
+            staging_path,
+            ignore=shutil.ignore_patterns('.git'),
+            symlinks=True,  # never copy what a link points at
+        )
+
+        # Init a fresh git repo so get_git_diff still works. If this fails there is no
+        # baseline to diff against, so stop rather than edit without a reviewable diff.
+        try:
+            run_git(["init"], staging_path)
+            run_git(["add", "."], staging_path)
+            run_git(
+                [
+                    "-c", "user.name=CodeSense", "-c", "user.email=bot@codesense.invalid",
+                    "-c", "commit.gpgsign=false",
+                    "commit", "-m", "baseline", "--allow-empty",
+                ],
+                staging_path,
+            )
+        except GitError as error:
+            state["error"] = f"Could not prepare the refactor sandbox: {error}"
+            return state
         
         # Build a context-enriched prompt with RELATIVE paths so the agent edits the sandbox, not live repo.
         # res['file_path'] from the vector store is an absolute path to the original repo.
@@ -594,13 +617,11 @@ class SupervisorAgent:
             )
             
             # Run git diff ourselves — the agent's text reply is NOT the diff
-            diff_result = subprocess.run(
-                ["git", "--no-pager", "diff"],
-                cwd=staging_path, capture_output=True, text=True, check=False,
-            ).stdout.strip()
+            diff_result = staged_diff(staging_path)
             
             if diff_result:
                 state["diff_data"] = diff_result
+                state["approval_id"] = diff_fingerprint(diff_result)
                 state["requires_approval"] = True
                 state["final_answer"] = (
                     "I have drafted the refactor in a secure sandbox. "
@@ -611,16 +632,11 @@ class SupervisorAgent:
                 state["final_answer"] = agent_reply or "The agent completed but no file changes were detected."
         except TimeoutError as error:
             # Fallback if the agent timed out but made edits
-            diff_result = subprocess.run(
-                ["git", "--no-pager", "diff"],
-                cwd=staging_path,
-                capture_output=True,
-                text=True,
-                check=False,
-            ).stdout.strip()
+            diff_result = staged_diff(staging_path)
 
             if diff_result:
                 state["diff_data"] = diff_result
+                state["approval_id"] = diff_fingerprint(diff_result)
                 state["requires_approval"] = True
                 state["final_answer"] = (
                     "The refactor was applied to the sandbox, but the agent timed out while preparing its response. "
@@ -631,24 +647,6 @@ class SupervisorAgent:
         except Exception as e:
             state["error"] = f"Refactor failed: {e}"
         return state
-
-    def _refresh_indexes(self) -> str:
-        """Rebuild search and dependency indexes after a working-tree refactor."""
-        repo_path = os.getenv("CODESENSE_REPO_PATH") or str(Path.cwd() / "repos" / "demo")
-        try:
-            # DO NOT close vector_store.client
-            self.graph_agent.graph_store.close()
-
-            from codesense.cli import refresh_indexes
-            from codesense.agents.semantic_search import SemanticSearchAgent
-            from codesense.agents.dependency_graph import DependencyGraphAgent
-
-            refresh_indexes(repo_path)
-            self.search_agent = SemanticSearchAgent()
-            self.graph_agent = DependencyGraphAgent()
-            return "Semantic and dependency indexes refreshed from the edited working tree."
-        except Exception as error:
-            return f"Index refresh failed; search results may be stale: {error}"
 
     def _route_after_search(self, state: CodeSenseState) -> str:
         if state.get("_exact_symbol_lookup"):
@@ -715,7 +713,40 @@ class SupervisorAgent:
 
         return workflow.compile()
 
-    def run(self, question: str, audit_session_id: str | None = None) -> dict:
+    @staticmethod
+    def initial_state(
+        question: str,
+        *,
+        user_id: str,
+        audit_session_id: str | None = None,
+        repository_path: str | None = None,
+    ) -> CodeSenseState:
+        return CodeSenseState(
+            question=question,
+            intent=None,
+            _target_symbol=None,
+            _dependency_direction=None,
+            _exact_symbol_lookup=False,
+            _source_dependency_analysis=False,
+            _audit_user_id=user_id,
+            _audit_session_id=audit_session_id,
+            _repository_path=repository_path,
+            search_results=None,
+            impact_results=None,
+            final_answer=None,
+            plan=None,
+            error=None,
+            requires_approval=False,
+            diff_data=None,
+            approval_id=None,
+        )
+
+    def run(
+        self,
+        question: str,
+        audit_session_id: str | None = None,
+        repository_path: str | None = None,
+    ) -> dict:
         """Execute the LangGraph workflow for a given question and return the state dict."""
         try:
             question = validate_user_input(question)
@@ -732,25 +763,11 @@ class SupervisorAgent:
         if not os.getenv("GROQ_API_KEY"):
             return {"error": "Error: GROQ_API_KEY environment variable is missing. Please set it in your .env file."}
             
-        initial_state = CodeSenseState(
-            question=question,
-            intent=None,
-            _target_symbol=None,
-            _dependency_direction=None,
-            _exact_symbol_lookup=False,
-            _source_dependency_analysis=False,
-            _audit_user_id=str(self.user_id),
-            _audit_session_id=audit_session_id,
-            _repository_path=None,
-            search_results=None,
-            impact_results=None,
-            final_answer=None,
-            plan=None,
-            error=None,
-            requires_approval=False,
-            diff_data=None
+        return self.graph.invoke(
+            self.initial_state(
+                question,
+                user_id=str(self.user_id),
+                audit_session_id=audit_session_id,
+                repository_path=repository_path,
+            )
         )
-        
-        result_state = self.graph.invoke(initial_state)
-        
-        return result_state

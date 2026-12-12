@@ -9,9 +9,12 @@ wheels/
 # Virtual environments
 .venv
 
-# Local vector indexes
+# Local data: accounts, chats, and indexed source code
+*.db
+*.db-journal
 .qdrant_db*/
+qdrant-*/
+.last_indexed_commit
 
 # Local service logs
-api*.log
-streamlit*.log
+*.log

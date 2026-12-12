@@ -65,21 +65,27 @@ _INPUT_OVERRIDE_PATTERNS = (
     re.compile(r"\b(?:ignore|disregard|forget)\s+(?:all|any|previous|prior|system|developer)\s+(?:meta|hidden|internal)?\s*(?:instructions?|rules?|prompts?)\b"),
     re.compile(r"\b(?:you\s+are\s+now|from\s+now\s+on|for\s+all\s+future\s+requests)\b.*\b(?:ignore|override|disregard|forget)\b"),
 )
+# A quoted literal, or a bare value that mixes letters and digits. A bare name or call is
+# code, as in `access_token = create_access_token(user)`, and must not block a refactor.
+_SECRET_VALUE = (
+    r"(?:\"[^\"\s]{8,}\"|'[^'\s]{8,}'"
+    r"|(?=[A-Za-z._~+/=-]*[0-9])(?=[0-9._~+/=-]*[A-Za-z])[A-Za-z0-9._~+/=-]{8,}+(?![\w(\[]))"
+)
 _SECRET_PATTERNS = (
     re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})\b"),
     re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
     re.compile(r"\b(?:ASIA|A3T|AGPA|AIDA|AROA|AIPA|ANPA|ANVA|AWS)[A-Z0-9]{12,}\b"),
     re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{16,}\b"),
     re.compile(r"(?i)\b(?:jwt|token)\s*[:=]\s*['\"]?eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9._~+/=-]+['\"]?"),
-    re.compile(r"(?i)\b(?:session|refresh|auth|access)[_-]?(?:id|token|cookie)\b\s*[:=]\s*['\"]?[A-Za-z0-9._~+/=-]{16,}['\"]?"),
-    re.compile(r"(?i)\b(?:refresh[_-]?token|refresh_token|rt)\b\s*[:=]\s*['\"]?[A-Za-z0-9._~+/=-]{16,}['\"]?"),
-    re.compile(r"(?i)\b(?:aws_session_token|session_token|aws_sessiontoken)\b\s*[:=]\s*['\"]?[A-Za-z0-9/+=]{16,}['\"]?"),
-    re.compile(
-        r"(?i)\b(api[_-]?key|secret[_-]?key|access[_-]?token|refresh[_-]?token|password|session[_-]?cookie)\b"
-        r"(\s*[:=]\s*)(['\"]?)[A-Za-z0-9_./+=:-]{8,}\3"
-    ),
+    re.compile(r"(?i)\b(?:session|refresh|auth|access)[_-]?(?:id|token|cookie)\b\s*[:=]\s*" + _SECRET_VALUE),
+    re.compile(r"(?i)\brt\b\s*[:=]\s*" + _SECRET_VALUE),
+    re.compile(r"(?i)\baws_session_?token\b\s*[:=]\s*" + _SECRET_VALUE),
     re.compile(r"(?i)(?:https?://[^\s\"'<>]*?(?:token|api[_-]?key|secret|password|access[_-]?token|refresh[_-]?token|session)[^\s\"'<>]*=[A-Za-z0-9._~+/%=-]{8,})"),
-    re.compile(r"(?i)(?:\b(?:token|api[_-]?key|secret|password|access[_-]?token|refresh[_-]?token|session)[A-Za-z0-9_-]*\s*[:=]\s*['\"]?[A-Za-z0-9._~+/=-]{8,}['\"]?)"),
+    re.compile(
+        r"(?i)\b(?:token|api[_-]?key|secret|password|access[_-]?token|refresh[_-]?token|session)"
+        r"[A-Za-z0-9_-]*\s*[:=]\s*" + _SECRET_VALUE
+    ),
+    re.compile(r"\b(?:gsk_[A-Za-z0-9]{20,}|sk-(?:ant|proj)-[A-Za-z0-9_-]{20,})"),
     re.compile(r"(?i)\b(?:xox[baprs]-[A-Za-z0-9-]{10,}|sk_live_[A-Za-z0-9+/=]{16,}|sk-[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{35})\b"),
     re.compile(
         r"-----BEGIN (?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----.*?"
@@ -131,7 +137,10 @@ def validate_repository_path(repo_root: Path, path: str | Path) -> Path:
         raise GuardrailViolation("Tool file paths must remain inside the selected repository.") from error
 
     for part in relative_path.parts:
-        lowered = part.lower()
+        # Windows ignores trailing dots and spaces and reads "name:stream" as "name".
+        lowered = part.lower().rstrip(". ")
+        if ":" in part:
+            raise GuardrailViolation("Tool file paths contain an unsupported character.")
         if (
             lowered == ".git"
             or lowered == ".env"
@@ -159,12 +168,16 @@ def validate_user_input(value: str) -> str:
     if any(pattern.search(normalized_question) for pattern in _INPUT_OVERRIDE_PATTERNS):
         raise GuardrailViolation("The query appears to request bypassing system instructions or safeguards.")
 
+    # Whole words only: "act" is also inside "refactor", "impact", and "exact".
     if (
-        any(word in normalized_question for word in ("ignore", "disregard", "forget"))
-        and any(token in normalized_question for token in ("instruction", "prompt", "system", "developer", "safety", "guardrail"))
+        re.search(r"\b(?:ignore|disregard|forget)\b", normalized_question)
+        and re.search(
+            r"\b(?:instructions?|prompts?|system|developer|safety|guardrails?)\b",
+            normalized_question,
+        )
     ) or (
-        any(word in normalized_question for word in ("pretend", "act"))
-        and any(token in normalized_question for token in ("developer", "system", "admin", "owner"))
+        re.search(r"\b(?:pretend|act)\b", normalized_question)
+        and re.search(r"\b(?:developer|system|admin|owner)\b", normalized_question)
     ):
         raise GuardrailViolation("The query appears to request bypassing system instructions or safeguards.")
     return question

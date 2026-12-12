@@ -11,24 +11,37 @@ from codesense.agents.dependency_graph import DependencyGraphAgent
 
 SKIP_DIRS = {".venv", "__pycache__", "tests", ".git", ".qdrant_db", "node_modules", "dist", "build", "target"}
 SUPPORTED_EXTENSIONS = {".py", ".js", ".jsx", ".ts", ".tsx", ".go", ".rs", ".java"}
+MAX_SOURCE_FILE_BYTES = 1_000_000
+
+def _is_indexable(file_path: Path) -> bool:
+    """Skip links, which could expose files outside the repository, and huge files."""
+    return (
+        not file_path.is_symlink()
+        and file_path.is_file()
+        and file_path.stat().st_size <= MAX_SOURCE_FILE_BYTES
+    )
 
 def _iter_source_files(path: Path):
-    for file_path in path.rglob("*"):
-        if file_path.suffix.lower() in SUPPORTED_EXTENSIONS and not any(part in SKIP_DIRS for part in file_path.parts):
+    root = path.resolve()
+    for file_path in root.rglob("*"):
+        if (
+            file_path.suffix.lower() in SUPPORTED_EXTENSIONS
+            and not any(part in SKIP_DIRS for part in file_path.relative_to(root).parts)
+            and file_path.resolve().is_relative_to(root)
+            and _is_indexable(file_path)
+        ):
             yield file_path
 
 def index_repo(repo_path: str, vector_store=None):
     path = Path(repo_path)
     if not path.exists() or not path.is_dir():
-        print(f"Error: {repo_path} is not a valid directory.")
-        sys.exit(1)
+        # Raise instead of exiting: this also runs inside the Celery worker.
+        raise ValueError(f"{repo_path} is not a valid directory.")
         
     parser = CodeParser()
     chunker = SemanticChunker()
-    close_vs = False
     if vector_store is None:
         vector_store = VectorStore()
-        close_vs = True
     
     print(f"--- Indexing repository {repo_path} ---")
     all_chunks = []
@@ -50,16 +63,14 @@ def index_repo(repo_path: str, vector_store=None):
 def graph_index_repo(repo_path: str, graph_store=None):
     path = Path(repo_path)
     if not path.exists() or not path.is_dir():
-        print(f"Error: {repo_path} is not a valid directory.")
-        sys.exit(1)
+        # Raise instead of exiting: this also runs inside the Celery worker.
+        raise ValueError(f"{repo_path} is not a valid directory.")
         
     parser = CodeParser()
     chunker = SemanticChunker()
     extractor = SymbolExtractor()
-    close_gs = False
     if graph_store is None:
         graph_store = GraphStore()
-        close_gs = True
     
     print(f"--- Graph-indexing repository {repo_path} ---")
     print("Clearing existing graph...")
@@ -82,8 +93,6 @@ def graph_index_repo(repo_path: str, graph_store=None):
     graph_store.index_chunks(all_chunks)
     print(f"Inserting {len(all_refs)} edges into Neo4j...")
     graph_store.index_references(all_refs)
-    if close_gs:
-        graph_store.close()
     print("Graph indexing complete.")
 
 
@@ -98,7 +107,7 @@ def incremental_refresh_indexes(repo_path: str, vector_store=None, graph_store=N
     Returns a status message.
     """
     import subprocess
-    path = Path(repo_path)
+    path = Path(repo_path).resolve()
 
     if changed_files is None:
         result = subprocess.run(
@@ -119,15 +128,10 @@ def incremental_refresh_indexes(repo_path: str, vector_store=None, graph_store=N
     chunker = SemanticChunker()
     extractor = SymbolExtractor()
     
-    close_vector = False
     if vector_store is None:
         vector_store = VectorStore()
-        close_vector = True
-        
-    close_graph = False
     if graph_store is None:
         graph_store = GraphStore()
-        close_graph = True
 
     total_chunks = 0
     total_refs = 0
@@ -140,9 +144,11 @@ def incremental_refresh_indexes(repo_path: str, vector_store=None, graph_store=N
         vector_store.delete_file_chunks(abs_path)
         graph_store.delete_file_nodes(abs_path)
 
-        if not file_path.exists():
-            # File was deleted by the refactor
-            print(f"  Removed index entries for deleted file: {rel_file}")
+        if any(part in SKIP_DIRS for part in Path(rel_file).parts):
+            continue
+        if not file_path.resolve().is_relative_to(path) or not _is_indexable(file_path):
+            # Deleted by the refactor, or not safe to index
+            print(f"  Removed index entries for: {rel_file}")
             continue
 
         try:
@@ -157,10 +163,6 @@ def incremental_refresh_indexes(repo_path: str, vector_store=None, graph_store=N
             print(f"  Re-indexed {rel_file}: {len(chunks)} chunks, {len(refs)} refs")
         except Exception as e:
             print(f"  Error re-indexing {rel_file}: {e}")
-
-    # DO NOT close vector_store.client
-    if close_graph:
-        graph_store.close()
 
     return (
         f"Incrementally re-indexed {len(changed_files)} file(s): "
@@ -192,15 +194,37 @@ def impact_analysis(symbol_name: str, max_hops: int):
     result = agent.get_impact(symbol_name, max_hops=max_hops)
     print(f"\n{result['summary']}")
 
-from dotenv import load_dotenv
-load_dotenv()
-
 def query_supervisor(question: str):
     from codesense.agents.supervisor import SupervisorAgent
     agent = SupervisorAgent()
     print(f"\n--- CodeSense: Answering '{question}' ---")
     answer = agent.run(question)
     print(f"\n{answer}\n")
+
+def set_password(email: str):
+    """Change an account's password from the server's console."""
+    import getpass
+
+    from codesense.auth import get_password_hash, normalize_email, validate_registration
+    from codesense.database import SessionLocal, User
+    from fastapi import HTTPException
+    from sqlalchemy import func
+
+    email = normalize_email(email)
+    with SessionLocal() as db:
+        user = db.query(User).filter(func.lower(User.email) == email).first()
+        if user is None:
+            raise ValueError(f"No account is registered for {email}.")
+        password = getpass.getpass("New password: ")
+        if password != getpass.getpass("Repeat new password: "):
+            raise ValueError("The passwords do not match.")
+        try:
+            validate_registration(email, password)
+        except HTTPException as error:
+            raise ValueError(error.detail) from error
+        user.hashed_password = get_password_hash(password)
+        db.commit()
+    print("Password changed.")
 
 def main():
     parser = argparse.ArgumentParser(description="CodeSense CLI")
@@ -222,6 +246,9 @@ def main():
     query_parser = subparsers.add_parser("query", help="Ask CodeSense a natural language question")
     query_parser.add_argument("question", help="The question to ask")
     
+    password_parser = subparsers.add_parser("set-password", help="Change a web account's password")
+    password_parser.add_argument("email", help="Email of the account")
+
     args = parser.parse_args()
     
     if args.command == "index":
@@ -234,6 +261,11 @@ def main():
         impact_analysis(args.symbol, args.hops)
     elif args.command == "query":
         query_supervisor(args.question)
+    elif args.command == "set-password":
+        set_password(args.email)
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except ValueError as error:
+        sys.exit(f"Error: {error}")

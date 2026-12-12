@@ -1,73 +1,100 @@
-import os
-from datetime import datetime, timedelta
-from typing import Optional
+import re
+from datetime import datetime, timedelta, timezone
+
+import bcrypt
+import jwt
 from fastapi import Depends, HTTPException, status
 from fastapi.security import OAuth2PasswordBearer
-import jwt
-import bcrypt
 from sqlalchemy.orm import Session
-from sqlalchemy.orm import Session
-from codesense.database import get_db_session, User
 
-# Security constants
-SECRET_KEY = os.getenv("JWT_SECRET_KEY", "codesense_super_secret_development_key")
+from codesense.config import jwt_secret
+from codesense.database import User, get_db_session
+
+SECRET_KEY = jwt_secret()
 ALGORITHM = "HS256"
-ACCESS_TOKEN_EXPIRE_MINUTES = 60 * 24 * 7 # 7 days
-GUEST_TOKEN_EXPIRE_MINUTES = 60 # 1 hour
+ACCESS_TOKEN_EXPIRE_MINUTES = 60 * 24  # 1 day
+GUEST_TOKEN_EXPIRE_MINUTES = 60  # 1 hour
+MIN_PASSWORD_CHARS = 8
+MAX_PASSWORD_BYTES = 72  # bcrypt ignores everything past this
+
+_EMAIL = re.compile(r"[^@\s]{1,64}@[^@\s]+\.[^@\s]{2,}")
 
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="login", auto_error=False)
 
-def verify_password(plain_password: str, hashed_password: str) -> bool:
-    try:
-        # bcrypt expects bytes. We truncate plain_password to 72 bytes safely.
-        password_bytes = plain_password.encode('utf-8')[:72]
-        return bcrypt.checkpw(password_bytes, hashed_password.encode('utf-8'))
-    except Exception:
-        return False
+
+def normalize_email(email: str) -> str:
+    return email.strip().lower()
+
+
+def validate_registration(email: str, password: str) -> None:
+    if len(email) > 254 or not _EMAIL.fullmatch(email):
+        raise HTTPException(status_code=422, detail="Enter a valid email address.")
+    if len(password) < MIN_PASSWORD_CHARS:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Passwords must contain at least {MIN_PASSWORD_CHARS} characters.",
+        )
+    if len(password.encode("utf-8")) > MAX_PASSWORD_BYTES:
+        raise HTTPException(
+            status_code=422, detail=f"Passwords cannot exceed {MAX_PASSWORD_BYTES} bytes."
+        )
+
 
 def get_password_hash(password: str) -> str:
-    password_bytes = password.encode('utf-8')[:72]
-    salt = bcrypt.gensalt()
-    return bcrypt.hashpw(password_bytes, salt).decode('utf-8')
+    password_bytes = password.encode("utf-8")[:MAX_PASSWORD_BYTES]
+    return bcrypt.hashpw(password_bytes, bcrypt.gensalt()).decode("utf-8")
 
-def create_access_token(data: dict, expires_delta: Optional[timedelta] = None):
-    to_encode = data.copy()
-    if expires_delta:
-        expire = datetime.utcnow() + expires_delta
-    else:
-        expire = datetime.utcnow() + timedelta(minutes=15)
-    to_encode.update({"exp": expire})
-    encoded_jwt = jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
-    return encoded_jwt
 
-async def get_current_user(token: str = Depends(oauth2_scheme), db: Session = Depends(get_db_session)):
-    credentials_exception = HTTPException(
-        status_code=status.HTTP_401_UNAUTHORIZED,
-        detail="Could not validate credentials",
-        headers={"WWW-Authenticate": "Bearer"},
+# Checked when an account does not exist, so response time does not reveal that.
+_UNKNOWN_USER_HASH = get_password_hash("unknown-user-placeholder")
+
+
+def verify_password(plain_password: str, hashed_password: str | None) -> bool:
+    password_bytes = plain_password.encode("utf-8")[:MAX_PASSWORD_BYTES]
+    try:
+        matches = bcrypt.checkpw(
+            password_bytes, (hashed_password or _UNKNOWN_USER_HASH).encode("utf-8")
+        )
+    except ValueError:
+        return False
+    return matches and hashed_password is not None
+
+
+def create_access_token(user: User) -> str:
+    minutes = GUEST_TOKEN_EXPIRE_MINUTES if user.is_guest else ACCESS_TOKEN_EXPIRE_MINUTES
+    return jwt.encode(
+        {
+            "sub": str(user.id),
+            "role": "guest" if user.is_guest else "authenticated",
+            "exp": datetime.now(timezone.utc) + timedelta(minutes=minutes),
+        },
+        SECRET_KEY,
+        algorithm=ALGORITHM,
     )
-    if not token:
-        raise credentials_exception
-        
-    try:
-        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
-        user_id: str = payload.get("sub")
-        role: str = payload.get("role")
-        if user_id is None:
-            raise credentials_exception
-    except jwt.PyJWTError:
-        raise credentials_exception
-        
-    user = db.query(User).filter(User.id == int(user_id)).first()
-    if user is None:
-        raise credentials_exception
-    return user
 
-async def get_current_user_or_guest(token: str = Depends(oauth2_scheme), db: Session = Depends(get_db_session)):
-    """Like get_current_user but returns None if no token is provided (allows public access)"""
-    if not token:
+
+def user_from_token(token: str | None, db: Session) -> User | None:
+    """Resolve a bearer token to an existing user, or None if it is not valid."""
+    if not isinstance(token, str) or not token:
         return None
     try:
-        return await get_current_user(token, db)
-    except HTTPException:
+        payload = jwt.decode(
+            token, SECRET_KEY, algorithms=[ALGORITHM], options={"require": ["exp", "sub"]}
+        )
+        user_id = int(payload["sub"])
+    except (jwt.PyJWTError, ValueError):
         return None
+    return db.query(User).filter(User.id == user_id).first()
+
+
+def get_current_user(
+    token: str | None = Depends(oauth2_scheme), db: Session = Depends(get_db_session)
+) -> User:
+    user = user_from_token(token, db)
+    if user is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Could not validate credentials",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    return user
