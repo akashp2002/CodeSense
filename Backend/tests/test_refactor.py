@@ -446,3 +446,57 @@ def test_rename_symbol_reports_missing_source_without_changing_existing_target(
         "async def get_db_session():\n"
         "    yield None\n"
     )
+
+
+def test_rename_follows_relative_grouped_aliased_and_reexported_imports(tmp_path, monkeypatch):
+    package = tmp_path / "src" / "pkg"
+    (package / "sub").mkdir(parents=True)
+    files = {
+        package / "core.py": '__all__ = ["old_name", "other"]\n\ndef old_name(x):\n    return x\n\ndef other():\n    return old_name(1)\n',
+        package / "__init__.py": 'from .core import old_name\n\n__all__ = ["old_name"]\n',
+        package / "public.py": "from .core import old_name as old_name\n",
+        package / "grouped.py": "from .core import (\n    other,\n    old_name,\n)\nvalue = old_name(other())\ncall(old_name=1)\n",
+        package / "sub" / "deep.py": "from ..core import old_name\nfrom .. import core\nold_name(core.old_name(2))\n",
+        package / "star.py": "from .core import *\nold_name(1)\n",
+        tmp_path / "app.py": "from pkg import old_name\nimport pkg.core as c\nold_name(c.old_name(3))\n",
+        tmp_path / "unrelated.py": "from elsewhere import old_name\nold_name(1)\nthing.old_name()\n",
+    }
+    for path, source in files.items():
+        path.write_text(source, encoding="utf-8")
+    monkeypatch.setenv("CODESENSE_REPO_PATH", str(tmp_path))
+
+    assert "Renamed" in rename_symbol("src/pkg/core.py", "old_name", "new_name")
+
+    updated = {path.name: path.read_text(encoding="utf-8") for path in files}
+    for name in ("core.py", "__init__.py", "deep.py", "star.py", "app.py"):
+        assert "old_name" not in updated[name], name
+    assert updated["public.py"] == "from .core import new_name as old_name\n"
+    assert "value = new_name(other())" in updated["grouped.py"]
+    assert "call(old_name=1)" in updated["grouped.py"]
+    assert updated["unrelated.py"] == files[tmp_path / "unrelated.py"]
+
+
+def test_rename_refuses_methods_whose_callers_cannot_be_resolved(tmp_path, monkeypatch):
+    source = "class A:\n    def run(self):\n        return 1\n\nA().run()\n"
+    (tmp_path / "a.py").write_text(source, encoding="utf-8")
+    monkeypatch.setenv("CODESENSE_REPO_PATH", str(tmp_path))
+
+    assert "is a method" in rename_symbol("a.py", "run", "start")
+    assert (tmp_path / "a.py").read_text(encoding="utf-8") == source
+
+
+def test_rename_completes_through_the_real_tool_process(tmp_path):
+    """Guards against the stdin deadlock that made every rename time out on Windows."""
+    import subprocess
+
+    from codesense.agents.refactor import RefactorAgent
+
+    (tmp_path / "a.py").write_text("def old():\n    return 1\n", encoding="utf-8")
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    agent = object.__new__(RefactorAgent)
+    agent.timeout_seconds = 60
+
+    result = agent.run_sync("User Request: Rename old to new", repository_path=str(tmp_path))
+
+    assert result.startswith("Renamed")  # plain text, not a list of content blocks
+    assert (tmp_path / "a.py").read_text(encoding="utf-8").startswith("def new()")

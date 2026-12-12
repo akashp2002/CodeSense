@@ -1,14 +1,17 @@
 import os
-from sqlalchemy import create_engine, Column, Integer, String, Boolean, DateTime
+from sqlalchemy import create_engine, Column, Integer, String, Boolean, DateTime, Text
 from sqlalchemy.orm import declarative_base, sessionmaker
 from datetime import datetime
-from pathlib import Path
+
+from codesense.config import BACKEND_ROOT
 
 # Setup SQLite Database
-DB_PATH = Path(__file__).resolve().parents[2] / "codesense.db"
-DATABASE_URL = f"sqlite:///{DB_PATH}"
+DATABASE_URL = os.getenv("CODESENSE_DATABASE_URL") or f"sqlite:///{BACKEND_ROOT / 'codesense.db'}"
 
-engine = create_engine(DATABASE_URL, connect_args={"check_same_thread": False})
+engine = create_engine(
+    DATABASE_URL,
+    connect_args={"check_same_thread": False} if DATABASE_URL.startswith("sqlite") else {},
+)
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
 Base = declarative_base()
@@ -30,6 +33,21 @@ class ChatSession(Base):
     repo_path = Column(String, index=True)
     history = Column(String, default="[]")
     created_at = Column(DateTime, default=datetime.utcnow)
+
+class BackgroundJob(Base):
+    __tablename__ = "background_jobs"
+
+    id = Column(String, primary_key=True, index=True)
+    user_id = Column(Integer, index=True, nullable=False)
+    job_type = Column(String, nullable=False)
+    status = Column(String, nullable=False, default="queued", index=True)
+    stage = Column(String, nullable=False, default="queued")
+    repo_path = Column(String, nullable=True, index=True)
+    active_key = Column(String, nullable=True, unique=True)
+    result = Column(Text, nullable=True)
+    error = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
 
 # Create tables
 Base.metadata.create_all(bind=engine)

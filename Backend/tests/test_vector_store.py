@@ -3,7 +3,7 @@ from codesense.vector_store import VectorStore
 from codesense.models.core import CodeChunk, LineRange
 
 def test_vector_store_indexing_and_search():
-    store = VectorStore(collection_name="test_collection", path=":memory:")
+    store = VectorStore(tenant_id="test", path=":memory:")
     
     chunks = [
         CodeChunk(
@@ -24,8 +24,11 @@ def test_vector_store_indexing_and_search():
         )
     ]
     
+    assert store.is_empty()
     store.index_chunks(chunks)
-    
+    store.index_chunks(chunks)  # re-indexing replaces chunks instead of duplicating them
+    assert store.client.count(store.collection_name).count == 2
+
     results = store.search("addition", limit=1)
     
     assert len(results) == 1

@@ -1,26 +1,43 @@
 import os
+from functools import lru_cache
+from typing import List
 
 from neo4j import GraphDatabase
-from typing import List
+
+import codesense.config  # noqa: F401  (loads .env before the settings below)
 from codesense.models.core import CodeChunk, SymbolReference
 
 # Connection constants - can be overridden via env vars
-NEO4J_URI = os.getenv("NEO4J_URI", "bolt://localhost:7687")
+NEO4J_URI = os.getenv("NEO4J_URI", "bolt://127.0.0.1:7687")
 NEO4J_USER = os.getenv("NEO4J_USER", "neo4j")
-NEO4J_PASSWORD = os.getenv("NEO4J_PASSWORD", "codesense_password")
+NEO4J_PASSWORD = os.getenv("NEO4J_PASSWORD", "")
+
+
+@lru_cache(maxsize=4)
+def _shared_driver(uri: str, user: str, password: str):
+    # Neo4j drivers are thread-safe connection pools meant to live as long as the process.
+    return GraphDatabase.driver(uri, auth=(user, password))
+
 
 class GraphStore:
-    def __init__(self, user_id: str = "default", uri: str = NEO4J_URI, user: str = NEO4J_USER, password: str = NEO4J_PASSWORD):
-        self.driver = GraphDatabase.driver(uri, auth=(user, password))
-        self.user_id = user_id
+    def __init__(self, tenant_id: str = "default", uri: str = NEO4J_URI, user: str = NEO4J_USER, password: str = NEO4J_PASSWORD):
+        self.driver = _shared_driver(uri, user, password)
+        self.tenant_id = tenant_id
 
-    def close(self):
-        self.driver.close()
+    def _ensure_schema(self, session):
+        # Without this every MERGE below scans all symbols of all users.
+        session.run(
+            "CREATE INDEX codesense_symbol IF NOT EXISTS "
+            "FOR (s:Symbol) ON (s.tenant_id, s.symbol_name)"
+        )
+        session.run(
+            "CREATE INDEX codesense_file IF NOT EXISTS FOR (f:File) ON (f.tenant_id, f.path)"
+        )
 
     def clear_graph(self):
         """Clear all nodes and edges (useful for re-indexing)."""
         with self.driver.session() as session:
-            session.run("MATCH (n) WHERE n.tenant_id = $tenant_id DETACH DELETE n", tenant_id=self.user_id)
+            session.run("MATCH (n) WHERE n.tenant_id = $tenant_id DETACH DELETE n", tenant_id=self.tenant_id)
 
     def delete_file_nodes(self, file_path: str):
         """Delete all nodes associated with a specific file to support incremental updates.
@@ -34,12 +51,13 @@ class GraphStore:
                 DETACH DELETE n
                 """,
                 file_path=file_path,
-                tenant_id=self.user_id
+                tenant_id=self.tenant_id
             )
 
     def index_chunks(self, chunks: List[CodeChunk]):
         """Create nodes for each code symbol."""
         with self.driver.session() as session:
+            self._ensure_schema(session)
             for chunk in chunks:
                 session.run(
                     """
@@ -54,7 +72,7 @@ class GraphStore:
                         s.signature = $signature,
                         s.docstring = $docstring
                     """,
-                    tenant_id=self.user_id,
+                    tenant_id=self.tenant_id,
                     file_path=chunk.file_path,
                     symbol_name=chunk.symbol_name,
                     start_line=chunk.line_range.start_line,
@@ -88,7 +106,7 @@ class GraphStore:
                         MERGE (target:Symbol {{tenant_id: $tenant_id, symbol_name: $callee_symbol}})
                         MERGE (source)-[:{rel_type} {{line: $line_number, file: $file_path}}]->(target)
                         """,
-                        tenant_id=self.user_id,
+                        tenant_id=self.tenant_id,
                         caller_symbol=ref.caller_symbol,
                         callee_symbol=ref.symbol_name,
                         line_number=ref.line_number,
@@ -104,7 +122,7 @@ class GraphStore:
                         FOREACH (resolved_target IN CASE WHEN target IS NULL THEN [] ELSE [target] END |
                             MERGE (source)-[:{rel_type} {{line: $line_number}}]->(resolved_target))
                         """,
-                        tenant_id=self.user_id,
+                        tenant_id=self.tenant_id,
                         file_path=ref.file_path,
                         symbol_name=ref.symbol_name,
                         line_number=ref.line_number
@@ -127,7 +145,7 @@ class GraphStore:
                       source.symbol_name AS symbol_name,
                        labels(source) AS node_type
                 """,
-                tenant_id=self.user_id,
+                tenant_id=self.tenant_id,
                 symbol_name=symbol_name
             )
             return [dict(record) for record in result]
@@ -147,7 +165,7 @@ class GraphStore:
                     target.file_path AS file_path,
                     labels(target) AS node_type
                 """,
-                tenant_id=self.user_id,
+                tenant_id=self.tenant_id,
                 symbol_name=symbol_name
             )
             return [dict(record) for record in result]
@@ -162,7 +180,7 @@ class GraphStore:
                 MATCH (source:Symbol {tenant_id: $tenant_id, symbol_name: $symbol_name})-[:CALLS|IMPORTS]->(target)
                 RETURN DISTINCT target.symbol_name AS symbol_name, target.file_path AS file_path
                 """,
-                tenant_id=self.user_id,
+                tenant_id=self.tenant_id,
                 symbol_name=symbol_name
             )
             return [dict(record) for record in result]
@@ -179,7 +197,7 @@ class GraphStore:
                 MATCH path = (start:Symbol {{tenant_id: $tenant_id, symbol_name: $symbol_name}})-[*1..{max_hops}]-(other)
                 RETURN path
                 """,
-                tenant_id=self.user_id,
+                tenant_id=self.tenant_id,
                 symbol_name=symbol_name
             )
             
@@ -189,7 +207,7 @@ class GraphStore:
             # Also add the starting node itself in case it has no edges
             start_result = session.run(
                 "MATCH (n:Symbol {tenant_id: $tenant_id, symbol_name: $symbol_name}) RETURN n", 
-                tenant_id=self.user_id,
+                tenant_id=self.tenant_id,
                 symbol_name=symbol_name
             )
             for record in start_result:

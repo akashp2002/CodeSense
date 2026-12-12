@@ -12,7 +12,7 @@ Instead of manually searching through a large codebase, understanding dependenci
 * **Neo4j**
 * **Git/GitHub**
 * **FastAPI**
-* **Streamlit**
+* **React**
 
 to understand a codebase, analyze dependencies, answer code-related questions, and safely perform refactoring operations.
 
@@ -133,7 +133,7 @@ before GitHub operations occur.
 
 ```text
                     ┌───────────────────────┐
-                    │       Streamlit       │
+                    │         React         │
                     │        Frontend       │
                     └───────────┬───────────┘
                                 │
@@ -182,7 +182,7 @@ A typical request follows this architecture:
 User
  │
  ▼
-Streamlit
+React web app
  │
  │ POST /query
  ▼
@@ -209,7 +209,28 @@ Supervisor
 
 The first step is loading a repository.
 
-The user provides a GitHub repository URL through the Streamlit UI.
+The user provides a GitHub repository URL through the web app.
+
+## Background Worker Foundation
+
+The backend includes Redis and Celery infrastructure for moving clone and indexing work out of HTTP requests. Qdrant runs as a shared service so the API and worker can use the same vector index. Start the backend services:
+
+```powershell
+Set-Location Backend
+docker compose up -d redis neo4j qdrant
+```
+
+Run a development worker from the backend directory:
+
+```powershell
+$env:PYTHONPATH = "src"
+$env:QDRANT_URL = "http://127.0.0.1:6333"
+.\.venv\Scripts\celery.exe -A codesense.celery_app:celery_app worker --loglevel=INFO --pool=solo
+```
+
+`start_backend.ps1` starts Redis, Neo4j, Qdrant, and a worker automatically unless Docker services are skipped (in which case those services must already be running). The solo pool is intended for local Windows development; production workers should run on Linux with an appropriate process pool. Set `QDRANT_URL` to the shared Qdrant HTTP endpoint for both API and worker processes; omit it to keep using the local embedded database.
+
+Switching from embedded Qdrant to the shared service does not move existing collections. The existing `.qdrant_db` data is left untouched; re-index repositories after switching to populate the shared Qdrant service.
 
 The frontend sends:
 
@@ -217,30 +238,13 @@ The frontend sends:
 POST /clone
 ```
 
-The backend:
+The API persists a job and enqueues clone/index work, then returns HTTP `202 Accepted` with a `job_id` and `status_url`. The frontend polls `GET /jobs/{job_id}` until the worker reports success or failure. Jobs are stored in the backend SQLite database and include `queued`, `running`, `succeeded`, or `failed` status plus a current stage. Job status is only visible to the user who submitted it.
 
-1. Extracts the repository name.
-2. Clones the repository.
-3. Stores it under:
+Repositories are stored under the submitting user's directory:
 
 ```text
-Backend/repos/<repository-name>
+Backend/repos/<user-id>/<repository-name>
 ```
-
-4. Determines the active repository.
-5. Stores the repository path using:
-
-```text
-CODESENSE_REPO_PATH
-```
-
-Example:
-
-```text
-CODESENSE_REPO_PATH=D:\CodeSense\Backend\repos\demo
-```
-
-This variable is important because the MCP server uses it to determine which repository it should operate on.
 
 ---
 
@@ -250,13 +254,16 @@ After cloning, CodeSense creates two types of indexes.
 
 ## Vector Index
 
-The frontend/backend triggers:
+The API provides background indexing endpoints:
 
 ```http
 POST /index-vectors
+POST /index-graph
+POST /reindex
+GET /jobs/{job_id}
 ```
 
-The codebase is processed into chunks and embeddings.
+The indexing `POST` endpoints also return HTTP `202 Accepted` and a status URL. A Celery worker processes the repository into chunks and embeddings or updates its Neo4j graph.
 
 The vector index enables semantic questions such as:
 
@@ -269,12 +276,6 @@ rather than requiring exact keyword matches.
 ---
 
 ## Dependency Graph
-
-The system also triggers:
-
-```http
-POST /index-graph
-```
 
 The repository is analyzed to build relationships between symbols.
 
@@ -880,7 +881,7 @@ Rename clean_text to preprocess_text
 
 ### Step 1 — User request
 
-Streamlit sends:
+The web app sends:
 
 ```http
 POST /query
@@ -1168,13 +1169,17 @@ Important variables include:
 
 ```env
 GROQ_API_KEY=your_groq_api_key
+JWT_SECRET_KEY=at_least_32_random_characters
+NEO4J_PASSWORD=your_neo4j_password
 
+# Optional: private repositories and pull requests
 GITHUB_TOKEN=your_github_token
+PR_ALLOWED_EMAILS=you@example.com
 
 CODESENSE_REPO_PATH=
 ```
 
-`CODESENSE_REPO_PATH` identifies the repository currently being modified.
+`CODESENSE_REPO_PATH` is an optional legacy fallback for tools that do not receive an explicit repository path. Interactive queries pass the selected user's repository directly, and background clone jobs do not set process-wide repository state.
 
 The GitHub token is required for operations such as:
 
@@ -1219,8 +1224,8 @@ CodeSense/
 │   ├── docker-compose.yml
 │   └── start_backend.ps1
 │
-├── frontend/
-│   └── app.py
+├── Frontend/
+│   └── src/App.tsx
 │
 └── README.md
 ```
@@ -1231,7 +1236,7 @@ CodeSense/
 
 | Component           | Technology      |
 | ------------------- | --------------- |
-| Frontend            | Streamlit       |
+| Frontend            | React + Vite    |
 | Backend             | FastAPI         |
 | Agent orchestration | LangGraph       |
 | LLM                 | Groq            |
@@ -1250,113 +1255,39 @@ CodeSense/
 
 # 24. Running the System
 
-## 1. Clone the repository
+You need Python 3.11+, [uv](https://docs.astral.sh/uv/), Node.js 20+, Git, and Docker Desktop.
 
-```bash
+```powershell
 git clone https://github.com/akashp2002/CodeSense.git
-cd CodeSense
-```
-
----
-
-## 2. Create virtual environment
-
-```bash
-python -m venv .venv
-```
-
-Activate it on Windows:
-
-```powershell
-.venv\Scripts\Activate.ps1
-```
-
----
-
-## 3. Install dependencies
-
-If using your existing project configuration:
-
-```bash
-pip install -r requirements.txt
-```
-
-or use the project's configured package manager.
-
----
-
-## 4. Configure environment
-
-Create:
-
-```text
-.env
-```
-
-from:
-
-```text
-.env.example
-```
-
-Configure:
-
-```env
-GROQ_API_KEY=...
-GITHUB_TOKEN=...
-```
-
----
-
-## 5. Start infrastructure
-
-If using Docker:
-
-```bash
-docker compose up -d
-```
-
-This starts the required infrastructure such as Neo4j and other configured services.
-
----
-
-## 6. Start backend
-
-From:
-
-```text
-D:\CodeSense\Backend
-```
-
-run:
-
-```powershell
+cd CodeSense\Backend
+uv sync
+Copy-Item .env.example .env   # then set GROQ_API_KEY and NEO4J_PASSWORD
 .\start_backend.ps1
 ```
 
-The backend runs on:
+The script starts Neo4j, Redis, Qdrant, the Celery worker, the API (`http://127.0.0.1:8001`), and
+the web app (`http://localhost:5173`), waits until all of them are healthy, and prints the command
+that stops them. It generates `JWT_SECRET_KEY` on first run. Logs are in `Backend/*.log`.
 
-```text
-http://localhost:8000
-```
+Useful switches: `-Port`, `-FrontendPort`, `-SkipDocker`, `-SkipFrontend`.
 
----
+Run the tests with `.\.venv\Scripts\python.exe -m pytest` from `Backend`.
 
-## 7. Start Streamlit
+## Security model
 
-Run the frontend according to the project's Streamlit entry point.
-
-Example:
-
-```bash
-streamlit run app.py
-```
-
-The UI normally runs on:
-
-```text
-http://localhost:8501
-```
+* **Accounts.** Anyone who can reach the API can register or start a guest session. Each user sees
+  only their own repositories, indexes, jobs, and history.
+* **Publishing.** `GITHUB_TOKEN` belongs to the server. Only accounts listed in `PR_ALLOWED_EMAILS`
+  can use it to clone private repositories or open pull requests. Emails are not verified, so
+  register an account before listing it.
+* **Approval.** A pull request contains exactly the diff that was shown. If the sandbox changed
+  after the review, approval is refused.
+* **Cloned code is never executed.** It is parsed, searched, and edited as data. Only
+  `https://github.com/<owner>/<repository>` URLs are accepted, and repositories are limited to 500 MB.
+* **Network.** Every service listens on this computer only. Before exposing CodeSense, put an HTTPS
+  reverse proxy in front of the API, and serve a production build of the web app. Rate limits are
+  kept in the API process, so run a single API worker.
+* **Lost passwords.** Run `.\.venv\Scripts\codesense.exe set-password <email>` on the server.
 
 ---
 
@@ -1684,7 +1615,7 @@ The final architecture can be summarized as:
                          USER
                            │
                            ▼
-                     STREAMLIT UI
+                       REACT UI  
                            │
                            │ HTTP
                            ▼

@@ -1,5 +1,6 @@
 from git import Repo
 
+from codesense import git_utils
 from codesense.ingestion import github_loader
 
 
@@ -55,6 +56,7 @@ def test_create_pull_request_uses_fresh_branch_when_previous_remote_branch_is_ah
             return github_repo
 
     monkeypatch.setenv("GITHUB_TOKEN", "test-token")
+    monkeypatch.setattr(git_utils, "ALLOWED_PROTOCOLS", "file")  # the remote is a local folder
     monkeypatch.setattr(github_loader, "Github", GitHubClient)
 
     pull_request_url = github_loader.create_pull_request(

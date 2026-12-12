@@ -20,3 +20,4 @@ class CodeSenseState(TypedDict):
     error: Optional[str]
     requires_approval: Optional[bool]
     diff_data: Optional[str]
+    approval_id: Optional[str]  # Fingerprint of diff_data; approving requires a match

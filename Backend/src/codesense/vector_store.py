@@ -1,3 +1,7 @@
+import os
+import re
+import uuid
+from functools import lru_cache
 from pathlib import Path
 
 from qdrant_client import QdrantClient
@@ -9,26 +13,74 @@ from typing import List
 
 DEFAULT_QDRANT_PATH = Path(__file__).resolve().parents[2] / ".qdrant_db"
 
-# Shared singleton client to avoid file-lock conflicts in embedded mode
+_INDEX_BATCH_SIZE = 128
+
 _shared_client: QdrantClient | None = None
 
+
+def repository_tenant(user_id: str | int, repo_name: str) -> str:
+    """Name the isolated index space for one repository of one user."""
+    return f"{user_id}_{repo_name}"
+
+
+@lru_cache(maxsize=1)
+def _dense_model() -> SentenceTransformer:
+    # A fast, lightweight local embedding model, loaded once per process.
+    return SentenceTransformer("all-MiniLM-L6-v2")
+
+
+@lru_cache(maxsize=1)
+def _sparse_model() -> SparseTextEmbedding:
+    return SparseTextEmbedding("Qdrant/bm25")
+
+
+def _chunk_id(chunk: CodeChunk) -> str:
+    # hash() is randomized per process, which left duplicates after re-indexing.
+    key = f"{chunk.file_path}\0{chunk.line_range.start_line}\0{chunk.symbol_name}"
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, key))
+
+
+def _create_qdrant_client(path: str | None = None) -> QdrantClient:
+    if path is not None:
+        return QdrantClient(path=path)
+
+    url = os.getenv("QDRANT_URL")
+    if url:
+        api_key = os.getenv("QDRANT_API_KEY")
+        if api_key:
+            return QdrantClient(url=url, api_key=api_key)
+        return QdrantClient(url=url)
+
+    return QdrantClient(path=str(DEFAULT_QDRANT_PATH))
+
+
 def _get_shared_client(path: str | None = None) -> QdrantClient:
+    """Reuse a client because embedded Qdrant permits only one local process."""
     global _shared_client
+    if path is not None:
+        return _create_qdrant_client(path)
     if _shared_client is None:
-        storage_path = str(DEFAULT_QDRANT_PATH if path is None else path)
-        _shared_client = QdrantClient(path=storage_path)
+        _shared_client = _create_qdrant_client()
     return _shared_client
 
 
+def qdrant_storage_description() -> dict[str, str]:
+    url = os.getenv("QDRANT_URL")
+    if url:
+        return {"mode": "remote"}
+    return {"mode": "embedded", "path": str(DEFAULT_QDRANT_PATH)}
+
+
 class VectorStore:
-    def __init__(self, user_id: str = "default", path: str | None = None):
+    def __init__(self, tenant_id: str = "default", path: str | None = None):
+        if not re.fullmatch(r"[A-Za-z0-9_.-]{1,200}", tenant_id):
+            raise ValueError("Invalid vector index tenant.")
         self.client = _get_shared_client(path)
-        self.user_id = user_id
-        self.collection_name = f"code_chunks_{user_id}"
-        # Using a fast, lightweight local embedding model
-        self.model = SentenceTransformer("all-MiniLM-L6-v2")
-        self.sparse_model = SparseTextEmbedding("Qdrant/bm25")
-        
+        self.tenant_id = tenant_id
+        self.collection_name = f"code_chunks_{tenant_id}"
+        self.model = _dense_model()
+        self.sparse_model = _sparse_model()
+
         self._ensure_collection()
 
     def _ensure_collection(self):
@@ -54,6 +106,14 @@ class VectorStore:
                     "bm25": models.SparseVectorParams(modifier=models.Modifier.IDF)
                 }
             )
+
+    def is_empty(self) -> bool:
+        return self.client.count(self.collection_name, exact=False).count == 0
+
+    @staticmethod
+    def drop(tenant_id: str) -> None:
+        """Remove a repository's collection without loading the embedding models."""
+        _get_shared_client().delete_collection(f"code_chunks_{tenant_id}")
 
     def clear_collection(self):
         """Delete and recreate the collection to wipe all old data."""
@@ -83,9 +143,10 @@ class VectorStore:
             print(f"Error deleting chunks for {file_path}: {e}")
             
     def index_chunks(self, chunks: List[CodeChunk]):
-        if not chunks:
-            return
-            
+        for start in range(0, len(chunks), _INDEX_BATCH_SIZE):
+            self._index_batch(chunks[start:start + _INDEX_BATCH_SIZE])
+
+    def _index_batch(self, chunks: List[CodeChunk]):
         texts = []
         payloads = []
         ids = []
@@ -98,8 +159,7 @@ class VectorStore:
             
             texts.append(text)
             payloads.append(chunk.model_dump())
-            # Simple unique positive integer ID based on hash
-            ids.append(abs(hash(chunk.file_path + str(chunk.line_range.start_line) + chunk.symbol_name)) % (10 ** 12))
+            ids.append(_chunk_id(chunk))
             
         embeddings = self.model.encode(texts)
         sparse_embeddings = list(self.sparse_model.embed(texts))
